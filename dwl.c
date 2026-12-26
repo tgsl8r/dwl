@@ -1,6 +1,7 @@
 /*
  * See LICENSE file for copyright and license details.
  */
+#include <fcntl.h>
 #include <getopt.h>
 #include <glob.h>
 #include <libinput.h>
@@ -329,6 +330,7 @@ static void gpureset(struct wl_listener *listener, void *data);
 static void handlecursoractivity(void);
 static int hidecursor(void *data);
 static void handlesig(int signo);
+static void loadtheme(void);
 static void incnmaster(const Arg *arg);
 static void inputdevice(struct wl_listener *listener, void *data);
 static const Key *keybinding(uint32_t mods, xkb_keysym_t sym);
@@ -380,6 +382,7 @@ static void startdrag(struct wl_listener *listener, void *data);
 static void tag(const Arg *arg);
 static void tagmon(const Arg *arg);
 static void tile(Monitor *m);
+static int themeready(int fd, uint32_t mask, void *data);
 static void togglefloating(const Arg *arg);
 static void togglefullscreen(const Arg *arg);
 static void toggletag(const Arg *arg);
@@ -404,6 +407,8 @@ static pid_t child_pid = -1;
 static int locked;
 static int lidclosed;
 static int exiting;
+static int theme; /* 0 dark, 1 light */
+static int themepipe[2] = {-1, -1};
 static void *exclusive_focus;
 static Client *focused_client;
 static struct wl_display *dpy;
@@ -1668,7 +1673,7 @@ focusclient(Client *c, int lift)
 		/* Don't change border color if there is an exclusive focus or we are
 		 * handling a drag operation */
 		if (!exclusive_focus && !seat->drag)
-			client_set_border_color(c, focuscolor);
+			client_set_border_color(c, focuscolor[theme]);
 	}
 
 	/* If an overlay is focused, don't focus or activate the client,
@@ -1684,7 +1689,7 @@ focusclient(Client *c, int lift)
 	if (focused_client && focused_client != c && !(c && client_is_unmanaged(c))) {
 		struct wlr_surface *s = client_surface(focused_client);
 		if (c)
-			client_set_border_color(focused_client, bordercolor);
+			client_set_border_color(focused_client, bordercolor[theme]);
 		if (s && s->mapped)
 			client_activate_surface(s, 0);
 		focused_client = NULL;
@@ -1804,6 +1809,11 @@ handlesig(int signo)
 		while (waitpid(-1, NULL, WNOHANG) > 0);
 	else if (signo == SIGINT || signo == SIGTERM)
 		quit(NULL);
+	else if (signo == SIGUSR1 && themepipe[1] >= 0) {
+		/* Recolour from the event loop, not here */
+		ssize_t r = write(themepipe[1], "", 1);
+		(void)r;
+	}
 }
 
 void
@@ -2032,6 +2042,26 @@ lidtoggle(struct wl_listener *listener, void *data)
 }
 
 void
+loadtheme(void)
+{
+	/* Mode written by the theme script: "dark" or "light" */
+	char path[PATH_MAX], buf[16] = "";
+	const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
+	FILE *f;
+
+	if (state && *state)
+		snprintf(path, sizeof(path), "%s/theme/mode", state);
+	else
+		snprintf(path, sizeof(path), "%s/.local/state/theme/mode", home ? home : "");
+	if ((f = fopen(path, "r"))) {
+		if (!fgets(buf, sizeof(buf), f))
+			buf[0] = '\0';
+		fclose(f);
+	}
+	theme = !strncmp(buf, "light", 5);
+}
+
+void
 locksession(struct wl_listener *listener, void *data)
 {
 	struct wlr_session_lock_v1 *session_lock = data;
@@ -2094,7 +2124,7 @@ mapnotify(struct wl_listener *listener, void *data)
 
 	for (i = 0; i < 4; i++) {
 		c->border[i] = wlr_scene_rect_create(c->scene, 0, 0,
-				c->isurgent ? urgentcolor : bordercolor);
+				c->isurgent ? urgentcolor[theme] : bordercolor[theme]);
 		c->border[i]->node.data = c;
 	}
 
@@ -2895,9 +2925,17 @@ setsel(struct wl_listener *listener, void *data)
 void
 setup(void)
 {
-	int drm_fd, i, sig[] = {SIGCHLD, SIGINT, SIGTERM, SIGPIPE};
+	int drm_fd, i, sig[] = {SIGCHLD, SIGINT, SIGTERM, SIGPIPE, SIGUSR1};
 	struct sigaction sa = {.sa_flags = SA_RESTART, .sa_handler = handlesig};
 	sigemptyset(&sa.sa_mask);
+
+	if (pipe(themepipe) < 0)
+		die("pipe:");
+	for (i = 0; i < 2; i++) {
+		fcntl(themepipe[i], F_SETFD, FD_CLOEXEC);
+		fcntl(themepipe[i], F_SETFL, O_NONBLOCK);
+	}
+	loadtheme();
 
 	for (i = 0; i < (int)LENGTH(sig); i++)
 		sigaction(sig[i], &sa, NULL);
@@ -2908,6 +2946,7 @@ setup(void)
 	 * clients from the Unix socket, managing Wayland globals, and so on. */
 	dpy = wl_display_create();
 	event_loop = wl_display_get_event_loop(dpy);
+	wl_event_loop_add_fd(event_loop, themepipe[0], WL_EVENT_READABLE, themeready, NULL);
 
 	/* The backend is a wlroots feature which abstracts the underlying input and
 	 * output hardware. The autocreate option will choose the most suitable
@@ -2918,7 +2957,7 @@ setup(void)
 
 	/* Initialize the scene graph used to lay out windows */
 	scene = wlr_scene_create();
-	root_bg = wlr_scene_rect_create(&scene->tree, 0, 0, rootcolor);
+	root_bg = wlr_scene_rect_create(&scene->tree, 0, 0, rootcolor[theme]);
 	for (i = 0; i < NUM_LAYERS; i++)
 		layers[i] = wlr_scene_tree_create(&scene->tree);
 	drag_icon = wlr_scene_tree_create(&scene->tree);
@@ -3234,6 +3273,25 @@ tile(Monitor *m)
 	}
 }
 
+int
+themeready(int fd, uint32_t mask, void *data)
+{
+	char buf[64];
+	Client *c, *sel = focustop(selmon);
+
+	while (read(fd, buf, sizeof(buf)) > 0);
+	loadtheme();
+
+	wlr_scene_rect_set_color(root_bg, rootcolor[theme]);
+	wl_list_for_each(c, &clients, link) {
+		if (client_is_unmanaged(c) || !c->border[0])
+			continue;
+		client_set_border_color(c, c->isurgent ? urgentcolor[theme]
+				: c == sel ? focuscolor[theme] : bordercolor[theme]);
+	}
+	return 0;
+}
+
 void
 togglefloating(const Arg *arg)
 {
@@ -3525,7 +3583,7 @@ urgent(struct wl_listener *listener, void *data)
 	printstatus();
 
 	if (client_surface(c)->mapped)
-		client_set_border_color(c, urgentcolor);
+		client_set_border_color(c, urgentcolor[theme]);
 }
 
 void
@@ -3750,7 +3808,7 @@ sethints(struct wl_listener *listener, void *data)
 	printstatus();
 
 	if (c->isurgent && surface && surface->mapped)
-		client_set_border_color(c, urgentcolor);
+		client_set_border_color(c, urgentcolor[theme]);
 }
 
 void
